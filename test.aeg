@@ -1,0 +1,10 @@
+fn _start() {
+    let x: u64 = 42;
+    let y: u64 = x + 10;
+    
+   
+
+    syscall(60, y, 0, 0);
+}
+
+
