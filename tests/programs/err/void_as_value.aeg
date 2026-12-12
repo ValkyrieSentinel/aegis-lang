@@ -1,0 +1,7 @@
+// expect-error: returns void and cannot be used as a value
+fn g() {
+}
+
+fn _start() {
+    let a: u64 = g();
+}

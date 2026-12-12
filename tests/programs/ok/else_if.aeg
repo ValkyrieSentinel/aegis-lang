@@ -1,0 +1,16 @@
+// expect-exit: 30
+fn classify(n: u64) -> u64 {
+    if n < 10 {
+        return 10;
+    } else if n < 100 {
+        return 20;
+    } else {
+        return 30;
+    }
+}
+
+fn _start() {
+    if classify(5) != 10 { return 1; }
+    if classify(50) != 20 { return 2; }
+    return classify(500);
+}

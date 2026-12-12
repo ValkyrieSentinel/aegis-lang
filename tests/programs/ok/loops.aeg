@@ -1,0 +1,11 @@
+// expect-exit: 45
+fn _start() {
+    let i: u64 = 0;
+    let sum: u64 = 0;
+    while i < 10 {
+        let step: u64 = i;
+        sum = sum + step;
+        i = i + 1;
+    }
+    syscall(60, sum, 0, 0);
+}

@@ -1,0 +1,14 @@
+// expect-exit: 0
+// Each check exits with its own code if it fails.
+fn _start() {
+    if 10 - 3 - 2 != 5 { return 1; }
+    if 2 + 3 * 4 != 14 { return 2; }
+    if (2 + 3) * 4 != 20 { return 3; }
+    if 100 / 10 / 5 != 2 { return 4; }
+    if 1 << 2 + 1 != 8 { return 5; }
+    if 6 & 3 == 2 != 2 { return 6; }
+    if (6 & 3) != 2 { return 7; }
+    if 17 % 5 != 2 { return 8; }
+    if -(3) + 5 != 2 { return 9; }
+    if (1 | 2 ^ 3) != 1 { return 10; }
+}

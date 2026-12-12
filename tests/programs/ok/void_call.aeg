@@ -1,0 +1,15 @@
+// expect-exit: 9
+fn set(p: u64, value: u64) {
+    *p = value;
+}
+
+fn nothing() {
+    return;
+}
+
+fn _start() {
+    let a: u64 = 1;
+    set(&a, 9);
+    nothing();
+    return a;
+}

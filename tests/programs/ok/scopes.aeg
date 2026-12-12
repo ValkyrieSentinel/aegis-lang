@@ -1,0 +1,11 @@
+// expect-exit: 12
+fn _start() {
+    let t1: u64 = 1;
+    let x: u64 = 10;
+    if 1 {
+        let x: u64 = 100;
+        t1 = x;
+    }
+    let x: u64 = x + 1;
+    return x + t1 - 99;
+}

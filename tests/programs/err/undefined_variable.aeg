@@ -1,0 +1,7 @@
+// expect-error: Undefined variable 'y'
+fn _start() {
+    if 1 {
+        let y: u64 = 1;
+    }
+    return y;
+}

@@ -1,0 +1,6 @@
+// expect-exit: 0
+// expect-stdout: hello, "aegis"\n
+fn _start() {
+    let msg: *u8 = "hello, \"aegis\"\n";
+    syscall(1, 1, msg, 15);
+}
