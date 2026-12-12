@@ -1,0 +1,4 @@
+// expect-error: Call to undefined function 'nope'
+fn _start() {
+    nope();
+}

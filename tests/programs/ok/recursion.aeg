@@ -1,0 +1,11 @@
+// expect-exit: 55
+fn fib(n: u64) -> u64 {
+    if n < 2 {
+        return n;
+    }
+    return fib(n - 1) + fib(n - 2);
+}
+
+fn _start() {
+    return fib(10);
+}

@@ -1,0 +1,4 @@
+// expect-exit: 0
+fn _start() {
+    let a: u64 = 1;
+}

@@ -1,0 +1,11 @@
+// expect-exit: 42
+fn add(a: u64, b: u64) -> u64 {
+    return a + b;
+}
+
+fn _start() {
+    let x: u64 = 10;
+    let y: u64 = 32;
+    let z: u64 = add(x, y);
+    syscall(60, z, 0, 0);
+}

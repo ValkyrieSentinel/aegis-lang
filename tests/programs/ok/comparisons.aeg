@@ -1,0 +1,16 @@
+// expect-exit: 0
+fn _start() {
+    let a: u64 = 5;
+    if a + 1 > 5 { } else { return 1; }
+    if a >= 5 { } else { return 2; }
+    if a <= 5 { } else { return 3; }
+    if a == 5 { } else { return 4; }
+    if a != 4 { } else { return 5; }
+    if a < 5 { return 6; }
+    let b: u64 = (a > 3) + (a > 4) + (a > 5);
+    if b != 2 { return 7; }
+    // Values are unsigned: 0 - 1 is the largest u64, not -1.
+    let c: u64 = 0 - 1;
+    if c < 5 { return 8; }
+    if 18446744073709551615 >> 60 != 15 { return 9; }
+}

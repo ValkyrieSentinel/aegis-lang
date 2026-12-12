@@ -1,0 +1,15 @@
+// expect-exit: 3
+fn first_multiple_of_three(start: u64) -> u64 {
+    let n: u64 = start;
+    while 1 {
+        if n % 3 == 0 {
+            return n;
+        }
+        n = n + 1;
+    }
+    return 0;
+}
+
+fn _start() {
+    return first_multiple_of_three(1);
+}

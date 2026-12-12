@@ -1,0 +1,4 @@
+// expect-error: does not fit in u64
+fn _start() {
+    return 18446744073709551616;
+}
