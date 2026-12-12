@@ -1,5 +1,4 @@
-// expect-error: does not fit in u64
-// stage: parse (the lexer and parser still stop with a panic rather than an error line)
+// expect-error: :3:12: integer literal 18446744073709551616 does not fit in u64
 fn _start() {
     return 18446744073709551616;
 }

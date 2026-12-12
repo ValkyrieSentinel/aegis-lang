@@ -2,9 +2,9 @@
 //! built into a static binary with llc and clang, run, and checked against the
 //! `// expect-exit:` and `// expect-stdout:` comments at its top. Every program
 //! in tests/programs/err must be rejected with the `// expect-error:` message,
-//! as an `error:` line and exit code 1 rather than a crash. Programs marked
-//! `// stage: parse` are exempt from that, since the lexer and parser still
-//! report errors by panicking.
+//! as an `error:` line and exit code 1 rather than a crash. Lexer and parser
+//! errors name the place as `file:line:col:`, so their expected messages start
+//! with `:line:col:` (the `// expect-error:` line itself is line 1).
 //!
 //! The ok programs need `llc` and `clang` on PATH and an x86-64 Linux host.
 
@@ -136,8 +136,6 @@ fn err_programs_are_rejected() {
         let expected_error = directive(&source, "expect-error")
             .unwrap_or_else(|| panic!("{} has no `// expect-error:` line", name));
 
-        let parse_stage = directive(&source, "stage").is_some_and(|stage| stage.starts_with("parse"));
-
         let compiled = compile(&program, &work_dir.join(format!("{}.ll", name)));
         let stderr = String::from_utf8_lossy(&compiled.stderr);
         if compiled.status.success() {
@@ -147,8 +145,9 @@ fn err_programs_are_rejected() {
                 "{}: expected error containing {:?}, got:\n{}",
                 name, expected_error, stderr
             ));
-        } else if !parse_stage
-            && (compiled.status.code() != Some(1) || !stderr.starts_with("error: "))
+        } else if compiled.status.code() != Some(1)
+            || !stderr.starts_with("error: ")
+            || stderr.contains("panicked")
         {
             failures.push(format!(
                 "{}: expected an `error:` line and exit code 1, got {:?}:\n{}",

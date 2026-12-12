@@ -1,0 +1,4 @@
+// expect-error: :2:16: expected a type (u64, u8 or a pointer such as *u8), found '{'
+fn answer() -> {
+    return 42;
+}

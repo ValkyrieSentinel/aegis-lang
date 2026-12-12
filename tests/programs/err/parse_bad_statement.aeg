@@ -1,0 +1,4 @@
+// expect-error: :3:5: expected a statement, found number 5
+fn _start() {
+    5;
+}

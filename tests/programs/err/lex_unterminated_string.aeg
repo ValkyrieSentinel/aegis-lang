@@ -1,0 +1,5 @@
+// expect-error: :3:18: unterminated string literal
+fn _start() {
+    let s: *u8 = "hello;
+    syscall(1, 1, s, 5);
+}

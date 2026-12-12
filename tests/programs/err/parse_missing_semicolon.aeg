@@ -1,0 +1,5 @@
+// expect-error: :3:14: expected ';' after statement
+fn _start() {
+    let x = 1
+    return x;
+}

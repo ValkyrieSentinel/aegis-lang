@@ -1,0 +1,6 @@
+// expect-error: :4:5: unterminated block comment
+fn _start() {
+    let x: u64 = 1;
+    /* this comment is never closed
+    return x;
+}
