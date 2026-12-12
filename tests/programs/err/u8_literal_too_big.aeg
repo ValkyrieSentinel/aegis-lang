@@ -1,0 +1,4 @@
+// expect-error: literal 256 does not fit in u8
+fn _start() {
+    let b: u8 = 256;
+}

@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::fmt;
 use std::iter::Peekable;
 use std::str::Chars;
 
@@ -11,6 +12,7 @@ enum Token {
     Else,
     While,
     Syscall,
+    As,
     U64,
     U8,
     Identifier(String),
@@ -144,6 +146,7 @@ impl<'a> Lexer<'a> {
                 "else" => Token::Else,
                 "while" => Token::While,
                 "syscall" => Token::Syscall,
+                "as" => Token::As,
                 "u64" => Token::U64,
                 "u8" => Token::U8,
                 _ => Token::Identifier(ident),
@@ -231,8 +234,30 @@ impl<'a> Lexer<'a> {
 enum Type {
     U64,
     U8,
-    PtrU8,
+    /// Pointer to a value of the inner type: `*u8`, `*u64`, `**u8`, ...
+    Ptr(Box<Type>),
     Void,
+}
+
+impl Type {
+    fn is_int(&self) -> bool {
+        matches!(self, Type::U64 | Type::U8)
+    }
+
+    fn is_ptr(&self) -> bool {
+        matches!(self, Type::Ptr(_))
+    }
+}
+
+impl fmt::Display for Type {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        match self {
+            Type::U64 => write!(f, "u64"),
+            Type::U8 => write!(f, "u8"),
+            Type::Ptr(inner) => write!(f, "*{}", inner),
+            Type::Void => write!(f, "void"),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -279,24 +304,85 @@ impl Op {
             _ => return None,
         })
     }
+
+    fn symbol(self) -> &'static str {
+        match self {
+            Op::Add => "+",
+            Op::Sub => "-",
+            Op::Mul => "*",
+            Op::Div => "/",
+            Op::Rem => "%",
+            Op::Eq => "==",
+            Op::Ne => "!=",
+            Op::Gt => ">",
+            Op::Lt => "<",
+            Op::Ge => ">=",
+            Op::Le => "<=",
+            Op::BitAnd => "&",
+            Op::BitOr => "|",
+            Op::BitXor => "^",
+            Op::Shl => "<<",
+            Op::Shr => ">>",
+        }
+    }
+
+    /// LLVM `icmp` predicate for a comparison, None for other operators.
+    /// Every integer type is unsigned, so ordered comparisons are unsigned too.
+    fn predicate(self) -> Option<&'static str> {
+        match self {
+            Op::Eq => Some("eq"),
+            Op::Ne => Some("ne"),
+            Op::Gt => Some("ugt"),
+            Op::Lt => Some("ult"),
+            Op::Ge => Some("uge"),
+            Op::Le => Some("ule"),
+            _ => None,
+        }
+    }
+
+    fn is_comparison(self) -> bool {
+        self.predicate().is_some()
+    }
+
+    fn is_shift(self) -> bool {
+        matches!(self, Op::Shl | Op::Shr)
+    }
 }
 
 #[derive(Debug)]
-enum Expr {
+enum ExprKind {
     Number(u64),
     StringLiteral(String),
     Identifier(String),
     AddrOf(String),
     Deref(Box<Expr>),
     Neg(Box<Expr>),
+    /// `expr as type`; the type checker also inserts these for implicit widening.
+    Cast(Box<Expr>, Type),
     Binary(Box<Expr>, Op, Box<Expr>),
     Call(String, Vec<Expr>),
-    Syscall(Box<Expr>, Box<Expr>, Box<Expr>, Box<Expr>),
+    /// The four register arguments: rax, rdi, rsi, rdx.
+    Syscall(Vec<Expr>),
+}
+
+#[derive(Debug)]
+struct Expr {
+    kind: ExprKind,
+    /// Filled in by the type checker; the parser leaves it as Void.
+    ty: Type,
+}
+
+impl Expr {
+    fn new(kind: ExprKind) -> Self {
+        Self { kind, ty: Type::Void }
+    }
 }
 
 #[derive(Debug)]
 enum Stmt {
-    Let(String, Type, Expr),
+    /// The type is None when the `let` has no annotation; the type checker
+    /// fills it in from the value.
+    Let(String, Option<Type>, Expr),
     Assign(String, Expr),
     DerefAssign(Expr, Expr),
     Return(Option<Expr>),
@@ -350,12 +436,7 @@ impl<'a> Parser<'a> {
             }
             Token::Star => {
                 self.advance();
-                if self.current_token == Token::U8 {
-                    self.advance();
-                    Type::PtrU8
-                } else {
-                    panic!("Expected 'u8' after '*'");
-                }
+                Type::Ptr(Box::new(self.parse_type()))
             }
             other => panic!("Expected type, found {:?}", other),
         }
@@ -368,7 +449,7 @@ impl<'a> Parser<'a> {
     /// Precedence climbing: parses operators that bind tighter than `min_power`,
     /// all of them left-associative (`10 - 3 - 2` is `(10 - 3) - 2`).
     fn parse_binary(&mut self, min_power: u8) -> Expr {
-        let mut left = self.parse_unary();
+        let mut left = self.parse_cast();
 
         while let Some((op, power)) = Op::from_token(&self.current_token) {
             if power <= min_power {
@@ -376,21 +457,34 @@ impl<'a> Parser<'a> {
             }
             self.advance();
             let right = self.parse_binary(power);
-            left = Expr::Binary(Box::new(left), op, Box::new(right));
+            left = Expr::new(ExprKind::Binary(Box::new(left), op, Box::new(right)));
         }
 
         left
+    }
+
+    /// `as` binds tighter than every binary operator and looser than the
+    /// unary ones, so `-x as u8` is `(-x) as u8` and `a + b as u64` is
+    /// `a + (b as u64)`.
+    fn parse_cast(&mut self) -> Expr {
+        let mut expr = self.parse_unary();
+        while self.current_token == Token::As {
+            self.advance();
+            let target = self.parse_type();
+            expr = Expr::new(ExprKind::Cast(Box::new(expr), target));
+        }
+        expr
     }
 
     fn parse_unary(&mut self) -> Expr {
         match &self.current_token {
             Token::Minus => {
                 self.advance();
-                Expr::Neg(Box::new(self.parse_unary()))
+                Expr::new(ExprKind::Neg(Box::new(self.parse_unary())))
             }
             Token::Star => {
                 self.advance();
-                Expr::Deref(Box::new(self.parse_unary()))
+                Expr::new(ExprKind::Deref(Box::new(self.parse_unary())))
             }
             Token::Ampersand => {
                 self.advance();
@@ -399,7 +493,7 @@ impl<'a> Parser<'a> {
                     other => panic!("Expected identifier after '&', found {:?}", other),
                 };
                 self.advance();
-                Expr::AddrOf(name)
+                Expr::new(ExprKind::AddrOf(name))
             }
             _ => self.parse_primary(),
         }
@@ -425,12 +519,12 @@ impl<'a> Parser<'a> {
     fn parse_primary(&mut self) -> Expr {
         match &self.current_token {
             Token::Number(n) => {
-                let val = Expr::Number(*n);
+                let val = Expr::new(ExprKind::Number(*n));
                 self.advance();
                 val
             }
             Token::StringLiteral(s) => {
-                let val = Expr::StringLiteral(s.clone());
+                let val = Expr::new(ExprKind::StringLiteral(s.clone()));
                 self.advance();
                 val
             }
@@ -445,22 +539,18 @@ impl<'a> Parser<'a> {
                 self.advance();
                 if self.current_token == Token::LParen {
                     let args = self.parse_call_args();
-                    Expr::Call(name, args)
+                    Expr::new(ExprKind::Call(name, args))
                 } else {
-                    Expr::Identifier(name)
+                    Expr::new(ExprKind::Identifier(name))
                 }
             }
             Token::Syscall => {
                 self.advance();
-                let mut args = self.parse_call_args();
+                let args = self.parse_call_args();
                 if args.len() != 4 {
                     panic!("syscall takes exactly 4 arguments (rax, rdi, rsi, rdx), got {}", args.len());
                 }
-                let rdx = args.pop().unwrap();
-                let rsi = args.pop().unwrap();
-                let rdi = args.pop().unwrap();
-                let rax = args.pop().unwrap();
-                Expr::Syscall(Box::new(rax), Box::new(rdi), Box::new(rsi), Box::new(rdx))
+                Expr::new(ExprKind::Syscall(args))
             }
             other => panic!("Unexpected token in expression: {:?}", other),
         }
@@ -488,11 +578,12 @@ impl<'a> Parser<'a> {
                 };
                 self.advance();
 
-                let mut var_type = Type::U64;
-                if self.current_token == Token::Colon {
+                let var_type = if self.current_token == Token::Colon {
                     self.advance();
-                    var_type = self.parse_type();
-                }
+                    Some(self.parse_type())
+                } else {
+                    None
+                };
 
                 self.expect(Token::Assign, "after variable name");
                 let expr = self.parse_expr();
@@ -515,7 +606,7 @@ impl<'a> Parser<'a> {
                 if self.current_token == Token::LParen {
                     let args = self.parse_call_args();
                     self.expect(Token::Semicolon, "after call");
-                    return Stmt::Expr(Expr::Call(name, args));
+                    return Stmt::Expr(Expr::new(ExprKind::Call(name, args)));
                 }
 
                 self.expect(Token::Assign, "after variable name in assignment");
@@ -640,26 +731,405 @@ fn always_returns(stmts: &[Stmt]) -> bool {
     })
 }
 
-/// LLVM type used at function boundaries. Every value is currently carried as
-/// an i64 inside a function, so non-void types are all passed as i64; giving
-/// u8 and *u8 their own representation needs a type checker first.
-fn llvm_type_str(t: &Type) -> &'static str {
-    match t {
-        Type::Void => "void",
-        Type::U64 | Type::U8 | Type::PtrU8 => "i64",
+/// True for expressions built only from integer literals, such as `3` or
+/// `-(2 * 4)`. They take their type from context, so with `b: u8`, `b + 1`
+/// adds two u8 values.
+fn is_int_literal(expr: &Expr) -> bool {
+    match &expr.kind {
+        ExprKind::Number(_) => true,
+        ExprKind::Neg(inner) => is_int_literal(inner),
+        ExprKind::Binary(left, op, right) => {
+            !op.is_comparison() && is_int_literal(left) && is_int_literal(right)
+        }
+        _ => false,
     }
 }
 
-struct FnSig {
-    return_type: Type,
-    param_count: usize,
+/// Conversions that `as` allows: between integer widths (zero-extend or
+/// truncate), between u64 and any pointer, and between pointer types.
+fn cast_allowed(from: &Type, to: &Type) -> bool {
+    match (from, to) {
+        (a, b) if a.is_int() && b.is_int() => true,
+        (Type::U64, Type::Ptr(_)) | (Type::Ptr(_), Type::U64) => true,
+        (Type::Ptr(_), Type::Ptr(_)) => true,
+        _ => false,
+    }
 }
 
+/// Replaces `expr` with `expr as to`. Used for conversions the language does
+/// implicitly, so the code generator only ever sees explicit ones.
+fn wrap_cast(expr: &mut Expr, to: Type) {
+    let inner = std::mem::replace(expr, Expr::new(ExprKind::Number(0)));
+    *expr = Expr {
+        kind: ExprKind::Cast(Box::new(inner), to.clone()),
+        ty: to,
+    };
+}
+
+/// Makes a checked expression have type `target`. The only implicit
+/// conversion is widening u8 to u64, which cannot lose a value; everything
+/// else needs an explicit `as`.
+fn coerce(expr: &mut Expr, target: &Type, context: &str) -> Result<(), String> {
+    if expr.ty == *target {
+        return Ok(());
+    }
+    if expr.ty == Type::U8 && *target == Type::U64 {
+        wrap_cast(expr, Type::U64);
+        return Ok(());
+    }
+    let hint = if cast_allowed(&expr.ty, target) {
+        format!(" (use 'as {}' to convert)", target)
+    } else {
+        String::new()
+    };
+    Err(format!(
+        "mismatched types in {}: expected {}, found {}{}",
+        context, target, expr.ty, hint
+    ))
+}
+
+struct FnSig {
+    params: Vec<Type>,
+    return_type: Type,
+}
+
+/// Runs between the parser and code generation. It rejects programs whose
+/// types don't fit together with an error message, and records the type of
+/// every expression in the tree, so code generation never has to guess:
+/// integer literals take the type their context expects, and implicit
+/// widenings become explicit casts.
+struct TypeChecker {
+    signatures: HashMap<String, FnSig>,
+    scopes: Vec<HashMap<String, Type>>,
+    current_fn: String,
+    current_return: Type,
+}
+
+impl TypeChecker {
+    fn check_program(funcs: &mut [Function]) -> Result<(), String> {
+        let mut checker = TypeChecker {
+            signatures: HashMap::new(),
+            scopes: Vec::new(),
+            current_fn: String::new(),
+            current_return: Type::Void,
+        };
+
+        // Collect every signature first, so functions can call each other in any order.
+        for f in funcs.iter() {
+            if checker.signatures.contains_key(&f.name) {
+                return Err(format!("Function '{}' is defined more than once", f.name));
+            }
+            checker.signatures.insert(
+                f.name.clone(),
+                FnSig {
+                    params: f.params.iter().map(|(_, ty)| ty.clone()).collect(),
+                    return_type: f.return_type.clone(),
+                },
+            );
+        }
+
+        for f in funcs.iter_mut() {
+            checker
+                .check_function(f)
+                .map_err(|e| format!("in function '{}': {}", f.name, e))?;
+        }
+        Ok(())
+    }
+
+    fn check_function(&mut self, func: &mut Function) -> Result<(), String> {
+        let is_start = func.name == "_start";
+        if !is_start && func.return_type != Type::Void && !always_returns(&func.body) {
+            return Err("can reach the end of its body without returning a value".to_string());
+        }
+
+        self.current_fn = func.name.clone();
+        self.current_return = func.return_type.clone();
+        let params = func.params.iter().cloned().collect();
+        self.scopes = vec![params];
+        self.check_block(&mut func.body)
+    }
+
+    fn check_block(&mut self, stmts: &mut [Stmt]) -> Result<(), String> {
+        self.scopes.push(HashMap::new());
+        let result = stmts.iter_mut().try_for_each(|stmt| self.check_stmt(stmt));
+        self.scopes.pop();
+        result
+    }
+
+    fn lookup_var(&self, name: &str) -> Result<Type, String> {
+        self.scopes
+            .iter()
+            .rev()
+            .find_map(|scope| scope.get(name).cloned())
+            .ok_or_else(|| format!("Undefined variable '{}'", name))
+    }
+
+    fn check_stmt(&mut self, stmt: &mut Stmt) -> Result<(), String> {
+        match stmt {
+            Stmt::Let(name, declared, expr) => {
+                // Check the value first, so `let x = x + 1;` reads the outer `x`.
+                let ty = match declared.clone() {
+                    Some(ty) => {
+                        self.check_expr(expr, Some(&ty))?;
+                        coerce(expr, &ty, &format!("'let {}'", name))?;
+                        ty
+                    }
+                    None => self.check_expr(expr, None)?,
+                };
+                *declared = Some(ty.clone());
+                self.scopes
+                    .last_mut()
+                    .expect("no open scope")
+                    .insert(name.clone(), ty);
+                Ok(())
+            }
+            Stmt::Assign(name, expr) => {
+                let ty = self.lookup_var(name)?;
+                self.check_expr(expr, Some(&ty))?;
+                coerce(expr, &ty, &format!("assignment to '{}'", name))
+            }
+            Stmt::DerefAssign(ptr_expr, val_expr) => {
+                let target = match self.check_expr(ptr_expr, None)? {
+                    Type::Ptr(inner) => *inner,
+                    other => {
+                        return Err(format!(
+                            "cannot assign through a value of type {} (only pointers can be dereferenced)",
+                            other
+                        ));
+                    }
+                };
+                self.check_expr(val_expr, Some(&target))?;
+                coerce(val_expr, &target, "assignment through a pointer")
+            }
+            Stmt::Return(value) => {
+                if self.current_fn == "_start" {
+                    // Returning from _start exits the process with the value as its code.
+                    if let Some(e) = value {
+                        let ty = self.check_expr(e, Some(&Type::U64))?;
+                        if !ty.is_int() {
+                            return Err(format!(
+                                "the exit code returned from _start must be an integer, found {}",
+                                ty
+                            ));
+                        }
+                        coerce(e, &Type::U64, "return")?;
+                    }
+                    return Ok(());
+                }
+                match (value, self.current_return.clone()) {
+                    (None, Type::Void) => Ok(()),
+                    (Some(_), Type::Void) => {
+                        Err("the function returns void, but 'return' has a value".to_string())
+                    }
+                    (None, ty) => Err(format!("'return' needs a value of type {}", ty)),
+                    (Some(e), ty) => {
+                        self.check_expr(e, Some(&ty))?;
+                        coerce(e, &ty, "return value")
+                    }
+                }
+            }
+            Stmt::If(cond, then_branch, else_branch) => {
+                self.check_expr(cond, None)?;
+                self.check_block(then_branch)?;
+                if let Some(else_stmts) = else_branch {
+                    self.check_block(else_stmts)?;
+                }
+                Ok(())
+            }
+            Stmt::While(cond, body) => {
+                self.check_expr(cond, None)?;
+                self.check_block(body)
+            }
+            Stmt::Expr(expr) => {
+                // A call statement may call a void function; anywhere else that is an error.
+                if let ExprKind::Call(name, args) = &mut expr.kind {
+                    expr.ty = self.check_call(name, args)?;
+                } else {
+                    self.check_expr(expr, None)?;
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn check_call(&mut self, name: &str, args: &mut [Expr]) -> Result<Type, String> {
+        let (params, return_type) = match self.signatures.get(name) {
+            Some(sig) => (sig.params.clone(), sig.return_type.clone()),
+            None => return Err(format!("Call to undefined function '{}'", name)),
+        };
+        if args.len() != params.len() {
+            return Err(format!(
+                "Function '{}' takes {} argument(s), but {} were given",
+                name,
+                params.len(),
+                args.len()
+            ));
+        }
+        for (i, (arg, param)) in args.iter_mut().zip(&params).enumerate() {
+            self.check_expr(arg, Some(param))?;
+            coerce(arg, param, &format!("argument {} of '{}'", i + 1, name))?;
+        }
+        Ok(return_type)
+    }
+
+    /// Checks `expr`, records its type in it and returns that type, which is
+    /// never Void. `expected` is the type the context wants, if any; only
+    /// integer literals use it, and the caller still has to coerce the result.
+    fn check_expr(&mut self, expr: &mut Expr, expected: Option<&Type>) -> Result<Type, String> {
+        let ty = match &mut expr.kind {
+            ExprKind::Number(n) => match expected {
+                Some(Type::U8) if *n > u8::MAX as u64 => {
+                    return Err(format!("literal {} does not fit in u8", n));
+                }
+                Some(Type::U8) => Type::U8,
+                _ => Type::U64,
+            },
+            ExprKind::StringLiteral(_) => Type::Ptr(Box::new(Type::U8)),
+            ExprKind::Identifier(name) => self.lookup_var(name)?,
+            ExprKind::AddrOf(name) => Type::Ptr(Box::new(self.lookup_var(name)?)),
+            ExprKind::Deref(inner) => match self.check_expr(inner, None)? {
+                Type::Ptr(pointee) => *pointee,
+                other => {
+                    return Err(format!(
+                        "cannot dereference a value of type {} (only pointers can be dereferenced)",
+                        other
+                    ));
+                }
+            },
+            ExprKind::Neg(inner) => {
+                let ty = self.check_expr(inner, expected)?;
+                if !ty.is_int() {
+                    return Err(format!("cannot negate a value of type {}", ty));
+                }
+                ty
+            }
+            ExprKind::Cast(inner, target) => {
+                let from = self.check_expr(inner, None)?;
+                if !cast_allowed(&from, target) {
+                    return Err(format!("cannot cast {} to {}", from, target));
+                }
+                target.clone()
+            }
+            ExprKind::Call(name, args) => {
+                let ty = self.check_call(name, args)?;
+                if ty == Type::Void {
+                    return Err(format!(
+                        "Function '{}' returns void and cannot be used as a value",
+                        name
+                    ));
+                }
+                ty
+            }
+            ExprKind::Syscall(args) => {
+                // Syscall arguments are raw 64-bit registers, so integers are
+                // widened and pointers passed as their address.
+                for arg in args.iter_mut() {
+                    let ty = self.check_expr(arg, None)?;
+                    if ty != Type::U64 {
+                        wrap_cast(arg, Type::U64);
+                    }
+                }
+                Type::U64
+            }
+            ExprKind::Binary(left, op, right) => self.check_binary(left, *op, right, expected)?,
+        };
+        expr.ty = ty.clone();
+        Ok(ty)
+    }
+
+    fn check_binary(
+        &mut self,
+        left: &mut Expr,
+        op: Op,
+        right: &mut Expr,
+        expected: Option<&Type>,
+    ) -> Result<Type, String> {
+        if op.is_shift() {
+            // The result has the type of the shifted value; the shift amount
+            // is converted to that width.
+            let lt = self.check_expr(left, expected)?;
+            let rt = self.check_expr(right, Some(&lt))?;
+            if !lt.is_int() || !rt.is_int() {
+                return Err(format!(
+                    "operator '{}' cannot be applied to {} and {}",
+                    op.symbol(),
+                    lt,
+                    rt
+                ));
+            }
+            if rt != lt {
+                wrap_cast(right, lt.clone());
+            }
+            return Ok(lt);
+        }
+
+        // The operands of a comparison don't take the type of its result.
+        let operand_hint = if op.is_comparison() { None } else { expected };
+        let (lt, rt) = if is_int_literal(left) && !is_int_literal(right) {
+            let rt = self.check_expr(right, operand_hint)?;
+            let lt = self.check_expr(left, Some(&rt))?;
+            (lt, rt)
+        } else {
+            let lt = self.check_expr(left, operand_hint)?;
+            let rt = self.check_expr(right, Some(&lt))?;
+            (lt, rt)
+        };
+
+        match (&lt, &rt) {
+            (a, b) if a.is_int() && b.is_int() => {
+                // Mixed widths are widened to u64.
+                let operand_type = if lt == rt {
+                    lt.clone()
+                } else {
+                    if lt == Type::U8 {
+                        wrap_cast(left, Type::U64);
+                    } else {
+                        wrap_cast(right, Type::U64);
+                    }
+                    Type::U64
+                };
+                Ok(if op.is_comparison() { Type::U64 } else { operand_type })
+            }
+            // Pointer arithmetic moves by whole elements, as in C.
+            (Type::Ptr(_), b) if b.is_int() && matches!(op, Op::Add | Op::Sub) => {
+                if rt != Type::U64 {
+                    wrap_cast(right, Type::U64);
+                }
+                Ok(lt)
+            }
+            (Type::Ptr(_), Type::Ptr(_)) if lt == rt && op.is_comparison() => Ok(Type::U64),
+            _ => Err(format!(
+                "operator '{}' cannot be applied to {} and {}",
+                op.symbol(),
+                lt,
+                rt
+            )),
+        }
+    }
+}
+
+fn llvm_type(t: &Type) -> &'static str {
+    match t {
+        Type::Void => "void",
+        Type::U64 => "i64",
+        Type::U8 => "i8",
+        Type::Ptr(_) => "ptr",
+    }
+}
+
+fn llvm_align(t: &Type) -> u32 {
+    match t {
+        Type::U8 => 1,
+        _ => 8,
+    }
+}
+
+/// Generates LLVM IR from a program the type checker has accepted. It relies
+/// on the types the checker recorded, and panics only on internal errors.
 struct CodeGen {
     globals: Vec<String>,
     string_counter: usize,
     label_counter: usize,
-    signatures: HashMap<String, FnSig>,
 
     // Per-function state, reset by generate_function_ir.
     body: Vec<String>,
@@ -669,7 +1139,6 @@ struct CodeGen {
     scopes: Vec<HashMap<String, String>>,
     terminated: bool,
     current_fn: String,
-    current_return: Type,
 }
 
 impl CodeGen {
@@ -678,7 +1147,6 @@ impl CodeGen {
             globals: Vec::new(),
             string_counter: 0,
             label_counter: 0,
-            signatures: HashMap::new(),
             body: Vec::new(),
             allocas: Vec::new(),
             reg_counter: 0,
@@ -686,7 +1154,6 @@ impl CodeGen {
             scopes: Vec::new(),
             terminated: false,
             current_fn: String::new(),
-            current_return: Type::Void,
         }
     }
 
@@ -751,16 +1218,21 @@ impl CodeGen {
                 return slot.clone();
             }
         }
-        panic!("Undefined variable '{}' in function '{}'", name, self.current_fn);
+        unreachable!("type checker let through undefined variable '{}' in '{}'", name, self.current_fn);
     }
 
-    /// Allocates a stack slot in the entry block and binds `name` to it in the
-    /// innermost scope. Slot names carry a '.', which identifiers cannot, so
-    /// they never collide with temporaries such as %t1.
-    fn declare_var(&mut self, name: &str) -> String {
+    /// Allocates a stack slot of type `ty` in the entry block and binds `name`
+    /// to it in the innermost scope. Slot names carry a '.', which identifiers
+    /// cannot, so they never collide with temporaries such as %t1.
+    fn declare_var(&mut self, name: &str, ty: &Type) -> String {
         self.var_counter += 1;
         let slot = format!("%{}.{}", name, self.var_counter);
-        self.allocas.push(format!("    {} = alloca i64, align 8", slot));
+        self.allocas.push(format!(
+            "    {} = alloca {}, align {}",
+            slot,
+            llvm_type(ty),
+            llvm_align(ty)
+        ));
         self.scopes
             .last_mut()
             .expect("no open scope")
@@ -768,51 +1240,94 @@ impl CodeGen {
         slot
     }
 
-    /// Lowers a value to an i1 for a branch: any non-zero value is true.
+    fn emit_load(&mut self, ty: &Type, ptr: &str) -> String {
+        let reg = self.new_reg();
+        self.emit(format!(
+            "{} = load {}, ptr {}, align {}",
+            reg,
+            llvm_type(ty),
+            ptr,
+            llvm_align(ty)
+        ));
+        reg
+    }
+
+    fn emit_store(&mut self, ty: &Type, val: &str, ptr: &str) {
+        self.emit(format!(
+            "store {} {}, ptr {}, align {}",
+            llvm_type(ty),
+            val,
+            ptr,
+            llvm_align(ty)
+        ));
+    }
+
+    /// Lowers a value to an i1 for a branch: any non-zero value (or non-null
+    /// pointer) is true.
     fn generate_condition(&mut self, cond: &Expr) -> String {
         let val = self.generate_expr_ir(cond);
+        let zero = if cond.ty.is_ptr() { "null" } else { "0" };
         let reg = self.new_reg();
-        self.emit(format!("{} = icmp ne i64 {}, 0", reg, val));
+        self.emit(format!("{} = icmp ne {} {}, {}", reg, llvm_type(&cond.ty), val, zero));
         reg
     }
 
     /// Returns the result register, or None for a call to a void function.
-    fn generate_call(&mut self, name: &str, args: &[Expr]) -> Option<String> {
-        let (return_type, param_count) = match self.signatures.get(name) {
-            Some(sig) => (sig.return_type.clone(), sig.param_count),
-            None => panic!("Call to undefined function '{}'", name),
-        };
-        if args.len() != param_count {
-            panic!(
-                "Function '{}' takes {} argument(s), but {} were given",
-                name,
-                param_count,
-                args.len()
-            );
-        }
-
+    fn generate_call(&mut self, name: &str, args: &[Expr], return_type: &Type) -> Option<String> {
         let mut arg_vals = Vec::new();
         for arg in args {
             let val = self.generate_expr_ir(arg);
-            arg_vals.push(format!("i64 {}", val));
+            arg_vals.push(format!("{} {}", llvm_type(&arg.ty), val));
         }
         let formatted_args = arg_vals.join(", ");
 
-        if return_type == Type::Void {
+        if *return_type == Type::Void {
             self.emit(format!("call void @{}({})", name, formatted_args));
             None
         } else {
             let res_reg = self.new_reg();
-            self.emit(format!("{} = call i64 @{}({})", res_reg, name, formatted_args));
+            self.emit(format!(
+                "{} = call {} @{}({})",
+                res_reg,
+                llvm_type(return_type),
+                name,
+                formatted_args
+            ));
             Some(res_reg)
         }
     }
 
+    fn generate_cast(&mut self, val: String, from: &Type, to: &Type) -> String {
+        let instr = match (from, to) {
+            _ if from == to => return val,
+            // Pointers are opaque in LLVM, so a pointer-to-pointer cast is free.
+            (Type::Ptr(_), Type::Ptr(_)) => return val,
+            (Type::U8, Type::U64) => "zext",
+            (Type::U64, Type::U8) => "trunc",
+            (Type::Ptr(_), Type::U64) => "ptrtoint",
+            (Type::U64, Type::Ptr(_)) => "inttoptr",
+            _ => unreachable!("type checker let through a cast from {} to {}", from, to),
+        };
+        let reg = self.new_reg();
+        self.emit(format!(
+            "{} = {} {} {} to {}",
+            reg,
+            instr,
+            llvm_type(from),
+            val,
+            llvm_type(to)
+        ));
+        reg
+    }
+
     fn generate_expr_ir(&mut self, expr: &Expr) -> String {
-        match expr {
-            // Printed as the signed bit pattern so LLVM accepts values above i64::MAX.
-            Expr::Number(n) => (*n as i64).to_string(),
-            Expr::StringLiteral(s) => {
+        match &expr.kind {
+            ExprKind::Number(n) => match expr.ty {
+                // Printed as signed bit patterns, which LLVM accepts for every value.
+                Type::U8 => (*n as u8 as i8).to_string(),
+                _ => (*n as i64).to_string(),
+            },
+            ExprKind::StringLiteral(s) => {
                 let (encoded, len) = self.encode_llvm_string(s);
                 self.string_counter += 1;
                 let global_name = format!("@.str.{}", self.string_counter);
@@ -821,76 +1336,77 @@ impl CodeGen {
                     "{} = private unnamed_addr constant [{} x i8] {}",
                     global_name, len, encoded
                 ));
-
-                let int_reg = self.new_reg();
-                self.emit(format!("{} = ptrtoint ptr {} to i64", int_reg, global_name));
-                int_reg
+                global_name
             }
-            Expr::AddrOf(name) => {
-                let slot = self.lookup_var(name);
-                let int_reg = self.new_reg();
-                self.emit(format!("{} = ptrtoint ptr {} to i64", int_reg, slot));
-                int_reg
+            ExprKind::AddrOf(name) => self.lookup_var(name),
+            ExprKind::Deref(ptr_expr) => {
+                let ptr = self.generate_expr_ir(ptr_expr);
+                self.emit_load(&expr.ty, &ptr)
             }
-            Expr::Deref(sub_expr) => {
-                let addr_val = self.generate_expr_ir(sub_expr);
-                let ptr_reg = self.new_reg();
-                self.emit(format!("{} = inttoptr i64 {} to ptr", ptr_reg, addr_val));
-                let val_reg = self.new_reg();
-                self.emit(format!("{} = load i64, ptr {}, align 8", val_reg, ptr_reg));
-                val_reg
-            }
-            Expr::Neg(sub_expr) => {
+            ExprKind::Neg(sub_expr) => {
                 let val = self.generate_expr_ir(sub_expr);
                 let reg = self.new_reg();
-                self.emit(format!("{} = sub i64 0, {}", reg, val));
+                self.emit(format!("{} = sub {} 0, {}", reg, llvm_type(&expr.ty), val));
                 reg
             }
-            Expr::Identifier(name) => {
+            ExprKind::Identifier(name) => {
                 let slot = self.lookup_var(name);
-                let val_reg = self.new_reg();
-                self.emit(format!("{} = load i64, ptr {}, align 8", val_reg, slot));
-                val_reg
+                self.emit_load(&expr.ty, &slot)
             }
-            Expr::Call(name, args) => match self.generate_call(name, args) {
-                Some(reg) => reg,
-                None => panic!("Function '{}' returns void and cannot be used as a value", name),
-            },
-            Expr::Syscall(rax, rdi, rsi, rdx) => {
-                let rax_val = self.generate_expr_ir(rax);
-                let rdi_val = self.generate_expr_ir(rdi);
-                let rsi_val = self.generate_expr_ir(rsi);
-                let rdx_val = self.generate_expr_ir(rdx);
+            ExprKind::Cast(inner, to) => {
+                let val = self.generate_expr_ir(inner);
+                self.generate_cast(val, &inner.ty, to)
+            }
+            ExprKind::Call(name, args) => self
+                .generate_call(name, args, &expr.ty)
+                .expect("type checker let through a void call used as a value"),
+            ExprKind::Syscall(args) => {
+                // The type checker made every argument a u64.
+                let vals: Vec<String> = args.iter().map(|arg| self.generate_expr_ir(arg)).collect();
                 let res_reg = self.new_reg();
                 self.emit(format!(
                     "{} = call i64 asm sideeffect \"syscall\", \"={{rax}},{{rax}},{{rdi}},{{rsi}},{{rdx}},~{{rcx}},~{{r11}},~{{memory}}\"(i64 {}, i64 {}, i64 {}, i64 {})",
-                    res_reg, rax_val, rdi_val, rsi_val, rdx_val
+                    res_reg, vals[0], vals[1], vals[2], vals[3]
                 ));
                 res_reg
             }
-            Expr::Binary(left, op, right) => {
+            ExprKind::Binary(left, op, right) => {
                 let left_val = self.generate_expr_ir(left);
                 let right_val = self.generate_expr_ir(right);
 
-                // Comparisons give an i1; widen it so every value stays an i64.
-                // All integer types are unsigned, so comparisons are unsigned too.
-                let predicate = match op {
-                    Op::Eq => Some("eq"),
-                    Op::Ne => Some("ne"),
-                    Op::Gt => Some("ugt"),
-                    Op::Lt => Some("ult"),
-                    Op::Ge => Some("uge"),
-                    Op::Le => Some("ule"),
-                    _ => None,
-                };
-                if let Some(predicate) = predicate {
+                // Comparisons give an i1; widen it to a u64 holding 0 or 1.
+                if let Some(predicate) = op.predicate() {
                     let cmp_reg = self.new_reg();
                     self.emit(format!(
-                        "{} = icmp {} i64 {}, {}",
-                        cmp_reg, predicate, left_val, right_val
+                        "{} = icmp {} {} {}, {}",
+                        cmp_reg,
+                        predicate,
+                        llvm_type(&left.ty),
+                        left_val,
+                        right_val
                     ));
                     let res_reg = self.new_reg();
                     self.emit(format!("{} = zext i1 {} to i64", res_reg, cmp_reg));
+                    return res_reg;
+                }
+
+                // Pointer plus or minus a u64 index, scaled by the element size.
+                if let Type::Ptr(pointee) = &left.ty {
+                    let index = if let Op::Sub = op {
+                        let neg = self.new_reg();
+                        self.emit(format!("{} = sub i64 0, {}", neg, right_val));
+                        neg
+                    } else {
+                        right_val
+                    };
+                    let res_reg = self.new_reg();
+                    self.emit(format!(
+                        "{} = getelementptr {}, ptr {}, i64 {}",
+                        res_reg,
+                        llvm_type(pointee),
+                        left_val,
+                        index
+                    ));
                     return res_reg;
                 }
 
@@ -908,7 +1424,14 @@ impl CodeGen {
                     _ => unreachable!("comparisons handled above"),
                 };
                 let res_reg = self.new_reg();
-                self.emit(format!("{} = {} i64 {}, {}", res_reg, instr, left_val, right_val));
+                self.emit(format!(
+                    "{} = {} {} {}, {}",
+                    res_reg,
+                    instr,
+                    llvm_type(&expr.ty),
+                    left_val,
+                    right_val
+                ));
                 res_reg
             }
         }
@@ -934,23 +1457,22 @@ impl CodeGen {
 
     fn generate_stmt_ir(&mut self, stmt: &Stmt) {
         match stmt {
-            Stmt::Let(name, _var_type, expr) => {
+            Stmt::Let(name, var_type, expr) => {
+                let ty = var_type.as_ref().expect("type checker fills in every let type");
                 // Evaluate first, so `let x = x + 1;` reads the outer `x`.
                 let val = self.generate_expr_ir(expr);
-                let slot = self.declare_var(name);
-                self.emit(format!("store i64 {}, ptr {}, align 8", val, slot));
+                let slot = self.declare_var(name, ty);
+                self.emit_store(ty, &val, &slot);
             }
             Stmt::Assign(name, expr) => {
                 let slot = self.lookup_var(name);
                 let val = self.generate_expr_ir(expr);
-                self.emit(format!("store i64 {}, ptr {}, align 8", val, slot));
+                self.emit_store(&expr.ty, &val, &slot);
             }
             Stmt::DerefAssign(ptr_expr, val_expr) => {
-                let addr_val = self.generate_expr_ir(ptr_expr);
+                let ptr = self.generate_expr_ir(ptr_expr);
                 let val = self.generate_expr_ir(val_expr);
-                let ptr_reg = self.new_reg();
-                self.emit(format!("{} = inttoptr i64 {} to ptr", ptr_reg, addr_val));
-                self.emit(format!("store i64 {}, ptr {}, align 8", val, ptr_reg));
+                self.emit_store(&val_expr.ty, &val, &ptr);
             }
             Stmt::Return(expr) => {
                 if self.current_fn == "_start" {
@@ -961,19 +1483,11 @@ impl CodeGen {
                     self.emit_exit(&code);
                     return;
                 }
-                match (expr, &self.current_return) {
-                    (None, Type::Void) => self.emit_terminator("ret void".to_string()),
-                    (Some(_), Type::Void) => panic!(
-                        "Function '{}' returns void but 'return' has a value",
-                        self.current_fn
-                    ),
-                    (None, _) => panic!(
-                        "Function '{}' must return a value",
-                        self.current_fn
-                    ),
-                    (Some(e), _) => {
+                match expr {
+                    None => self.emit_terminator("ret void".to_string()),
+                    Some(e) => {
                         let val = self.generate_expr_ir(e);
-                        self.emit_terminator(format!("ret i64 {}", val));
+                        self.emit_terminator(format!("ret {} {}", llvm_type(&e.ty), val));
                     }
                 }
             }
@@ -1024,23 +1538,18 @@ impl CodeGen {
 
                 self.start_block(&end_label);
             }
-            Stmt::Expr(Expr::Call(name, args)) => {
-                self.generate_call(name, args);
-            }
             Stmt::Expr(expr) => {
-                self.generate_expr_ir(expr);
+                if let ExprKind::Call(name, args) = &expr.kind {
+                    self.generate_call(name, args, &expr.ty);
+                } else {
+                    self.generate_expr_ir(expr);
+                }
             }
         }
     }
 
     fn generate_function_ir(&mut self, func: &Function) -> String {
         let is_start = func.name == "_start";
-        if !is_start && func.return_type != Type::Void && !always_returns(&func.body) {
-            panic!(
-                "Function '{}' can reach the end of its body without returning a value",
-                func.name
-            );
-        }
 
         self.body = Vec::new();
         self.allocas = Vec::new();
@@ -1049,18 +1558,17 @@ impl CodeGen {
         self.scopes = vec![HashMap::new()];
         self.terminated = false;
         self.current_fn = func.name.clone();
-        self.current_return = func.return_type.clone();
 
-        let ret_type = if is_start { "void" } else { llvm_type_str(&func.return_type) };
+        let ret_type = if is_start { "void" } else { llvm_type(&func.return_type) };
         let params_str: Vec<String> = func
             .params
             .iter()
-            .map(|(p_name, p_type)| format!("{} %{}.arg", llvm_type_str(p_type), p_name))
+            .map(|(p_name, p_type)| format!("{} %{}.arg", llvm_type(p_type), p_name))
             .collect();
 
-        for (p_name, _p_type) in &func.params {
-            let slot = self.declare_var(p_name);
-            self.emit(format!("store i64 %{}.arg, ptr {}, align 8", p_name, slot));
+        for (p_name, p_type) in &func.params {
+            let slot = self.declare_var(p_name, p_type);
+            self.emit_store(p_type, &format!("%{}.arg", p_name), &slot);
         }
 
         self.generate_block_ir(&func.body);
@@ -1071,7 +1579,8 @@ impl CodeGen {
             } else if func.return_type == Type::Void {
                 self.emit_terminator("ret void".to_string());
             } else {
-                // always_returns() proved this block has no predecessors.
+                // The type checker proved, with always_returns(), that this
+                // block has no predecessors.
                 self.emit_terminator("unreachable".to_string());
             }
         }
@@ -1101,19 +1610,6 @@ impl CodeGen {
     }
 
     fn generate_llvm_ir(&mut self, funcs: &[Function]) -> String {
-        for f in funcs {
-            if self.signatures.contains_key(&f.name) {
-                panic!("Function '{}' is defined more than once", f.name);
-            }
-            self.signatures.insert(
-                f.name.clone(),
-                FnSig {
-                    return_type: f.return_type.clone(),
-                    param_count: f.params.len(),
-                },
-            );
-        }
-
         let mut func_irs = Vec::new();
         for f in funcs {
             func_irs.push(self.generate_function_ir(f));
@@ -1171,7 +1667,12 @@ fn main() {
     let lexer = Lexer::new(&source_code);
     let mut parser = Parser::new(lexer);
 
-    let ast = parser.parse_program();
+    let mut ast = parser.parse_program();
+    if let Err(message) = TypeChecker::check_program(&mut ast) {
+        eprintln!("error: {}", message);
+        std::process::exit(1);
+    }
+
     let mut codegen = CodeGen::new();
     let llvm_ir = codegen.generate_llvm_ir(&ast);
 

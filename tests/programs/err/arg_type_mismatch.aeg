@@ -1,0 +1,8 @@
+// expect-error: mismatched types in argument 1 of 'print': expected *u8, found u64
+fn print(s: *u8) {
+    syscall(1, 1, s, 1);
+}
+
+fn _start() {
+    print(65);
+}

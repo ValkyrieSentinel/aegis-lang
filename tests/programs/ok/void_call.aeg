@@ -1,5 +1,5 @@
 // expect-exit: 9
-fn set(p: u64, value: u64) {
+fn set(p: *u64, value: u64) {
     *p = value;
 }
 

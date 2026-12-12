@@ -1,0 +1,5 @@
+// expect-error: operator '==' cannot be applied to *u64 and *u8
+fn _start() {
+    let a: u64 = 1;
+    if &a == "x" { return 1; }
+}

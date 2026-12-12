@@ -1,0 +1,31 @@
+// expect-exit: 42
+// u8 values are real bytes: arithmetic wraps at 256 and comparisons are unsigned.
+fn inc(x: u8) -> u8 {
+    return x + 1;
+}
+
+fn _start() {
+    let b: u8 = 250;
+    b = b + 10;
+    if b != 4 { return 1; }
+    if inc(255) != 0 { return 2; }
+
+    // 200 is negative as a signed byte, so a signed comparison would get these wrong.
+    let big: u8 = 200;
+    if big > 100 { } else { return 3; }
+    if big < 100 { return 4; }
+    if big >> 4 != 12 { return 5; }
+
+    let c: u8 = 0 - 1;
+    if c != 255 { return 6; }
+    if big + 100 != 44 { return 7; }
+
+    // u8 widens to u64 on its own; u64 narrows to u8 only with `as`.
+    let wide: u64 = big;
+    if wide + 100 != 300 { return 8; }
+    let mixed = big + wide;
+    if mixed != 400 { return 9; }
+    if 300 as u8 != 44 { return 10; }
+    if (big as u64) << 4 != 3200 { return 11; }
+    return inc(41);
+}
