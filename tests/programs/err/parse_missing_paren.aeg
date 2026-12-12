@@ -1,0 +1,4 @@
+// expect-error: :3:14: expected ')' after call arguments, found ';'
+fn _start() {
+    f(1, 2, 3;
+}

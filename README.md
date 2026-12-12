@@ -19,7 +19,24 @@ Takes .aeg source files and produces output.ll (LLVM IR). You can then compile t
 - Operators, tightest first: unary - * &, then as, then * / %, then + -, then << >>, then < > <= >=, then == !=, then &, then ^, then |
 - All binary operators are left-associative, and all arithmetic and comparisons are unsigned
 - Comparisons produce 1 or 0, and any non-zero value counts as true in if and while
-- Comments: // line comments
+- Comments: // line comments and /* block comments */ (block comments do not nest)
+- Strings stay on one line: a line break inside quotes is an error, use \n instead
+
+## Error messages
+
+Mistakes are reported as an `error:` line, and the compiler exits with code 1.
+Lexer and parser errors name the file, line and column (counted in characters
+from 1), and show the line with a caret under the spot:
+
+    error: prog.aeg:2:14: expected ';' after statement
+      |
+    2 |     let x = 1
+      |              ^
+
+The lexer reports unknown characters, unterminated strings and block comments,
+unknown escapes and integer literals that don't fit in u64. The parser reports
+the token it expected and the one it found, or an unexpected end of file.
+Type errors are still reported without a position.
 
 ## Types
 

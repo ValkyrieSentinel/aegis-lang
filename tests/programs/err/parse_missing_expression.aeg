@@ -1,0 +1,4 @@
+// expect-error: :3:13: expected an expression, found ';'
+fn _start() {
+    let x = ;
+}

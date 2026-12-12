@@ -1,0 +1,4 @@
+// expect-error: :3:22: unknown escape sequence '\q' in string literal
+fn _start() {
+    let s: *u8 = "abc\q";
+}

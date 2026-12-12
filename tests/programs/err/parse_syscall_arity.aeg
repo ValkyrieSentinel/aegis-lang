@@ -1,0 +1,4 @@
+// expect-error: :3:5: syscall takes exactly 4 arguments (rax, rdi, rsi, rdx), got 2
+fn _start() {
+    syscall(60, 0);
+}

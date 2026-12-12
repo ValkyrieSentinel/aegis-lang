@@ -1,7 +1,5 @@
 use std::collections::HashMap;
 use std::fmt;
-use std::iter::Peekable;
-use std::str::Chars;
 
 #[derive(Debug, PartialEq, Clone)]
 enum Token {
@@ -46,99 +44,234 @@ enum Token {
     Eof,
 }
 
-struct Lexer<'a> {
-    input: Peekable<Chars<'a>>,
+impl fmt::Display for Token {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        let symbol = match self {
+            Token::Fn => "'fn'",
+            Token::Let => "'let'",
+            Token::Return => "'return'",
+            Token::If => "'if'",
+            Token::Else => "'else'",
+            Token::While => "'while'",
+            Token::Syscall => "'syscall'",
+            Token::As => "'as'",
+            Token::U64 => "'u64'",
+            Token::U8 => "'u8'",
+            Token::Identifier(name) => return write!(f, "identifier '{}'", name),
+            Token::Number(n) => return write!(f, "number {}", n),
+            Token::StringLiteral(_) => "string literal",
+            Token::Assign => "'='",
+            Token::Plus => "'+'",
+            Token::Minus => "'-'",
+            Token::Star => "'*'",
+            Token::Slash => "'/'",
+            Token::Percent => "'%'",
+            Token::Ampersand => "'&'",
+            Token::Pipe => "'|'",
+            Token::Caret => "'^'",
+            Token::Shl => "'<<'",
+            Token::Shr => "'>>'",
+            Token::Greater => "'>'",
+            Token::Less => "'<'",
+            Token::GreaterEq => "'>='",
+            Token::LessEq => "'<='",
+            Token::EqEq => "'=='",
+            Token::NotEq => "'!='",
+            Token::Arrow => "'->'",
+            Token::Colon => "':'",
+            Token::Comma => "','",
+            Token::Semicolon => "';'",
+            Token::LParen => "'('",
+            Token::RParen => "')'",
+            Token::LBrace => "'{'",
+            Token::RBrace => "'}'",
+            Token::Eof => "end of file",
+        };
+        write!(f, "{}", symbol)
+    }
 }
 
-impl<'a> Lexer<'a> {
-    fn new(input: &'a str) -> Self {
+/// A place in the source: 1-based line and column, counted in characters.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Pos {
+    line: usize,
+    col: usize,
+}
+
+/// An error from the lexer or the parser, at the place it was found.
+#[derive(Debug, PartialEq)]
+struct SyntaxError {
+    pos: Pos,
+    message: String,
+}
+
+impl SyntaxError {
+    fn new(pos: Pos, message: impl Into<String>) -> Self {
+        Self { pos, message: message.into() }
+    }
+}
+
+type SyntaxResult<T> = Result<T, SyntaxError>;
+
+struct Lexer {
+    chars: Vec<char>,
+    index: usize,
+    pos: Pos,
+    /// Where the last token ended; the end of file is reported there, so an
+    /// error about a missing `}` points just past the last thing written.
+    last_token_end: Pos,
+}
+
+impl Lexer {
+    fn new(input: &str) -> Self {
+        let start = Pos { line: 1, col: 1 };
         Self {
-            input: input.chars().peekable(),
+            chars: input.chars().collect(),
+            index: 0,
+            pos: start,
+            last_token_end: start,
         }
     }
 
-    fn skip_whitespace_and_comments(&mut self) {
-        loop {
-            while let Some(&c) = self.input.peek() {
-                if c.is_whitespace() {
-                    self.input.next();
-                } else {
-                    break;
-                }
-            }
+    fn peek(&self) -> Option<char> {
+        self.chars.get(self.index).copied()
+    }
 
-            // `//` line comment: needs two characters of lookahead, so clone the iterator.
-            let mut ahead = self.input.clone();
-            if ahead.next() == Some('/') && ahead.next() == Some('/') {
-                while let Some(&c) = self.input.peek() {
-                    if c == '\n' {
-                        break;
-                    }
-                    self.input.next();
+    fn peek_second(&self) -> Option<char> {
+        self.chars.get(self.index + 1).copied()
+    }
+
+    fn bump(&mut self) -> Option<char> {
+        let c = self.peek()?;
+        self.index += 1;
+        if c == '\n' {
+            self.pos.line += 1;
+            self.pos.col = 1;
+        } else {
+            self.pos.col += 1;
+        }
+        Some(c)
+    }
+
+    fn skip_whitespace_and_comments(&mut self) -> SyntaxResult<()> {
+        loop {
+            match (self.peek(), self.peek_second()) {
+                (Some(c), _) if c.is_whitespace() => {
+                    self.bump();
                 }
-            } else {
-                break;
+                (Some('/'), Some('/')) => {
+                    while let Some(c) = self.peek() {
+                        if c == '\n' {
+                            break;
+                        }
+                        self.bump();
+                    }
+                }
+                (Some('/'), Some('*')) => {
+                    let start = self.pos;
+                    self.bump();
+                    self.bump();
+                    loop {
+                        match (self.peek(), self.peek_second()) {
+                            (Some('*'), Some('/')) => {
+                                self.bump();
+                                self.bump();
+                                break;
+                            }
+                            (Some(_), _) => {
+                                self.bump();
+                            }
+                            (None, _) => {
+                                return Err(SyntaxError::new(start, "unterminated block comment"));
+                            }
+                        }
+                    }
+                }
+                _ => return Ok(()),
             }
         }
     }
 
     /// Consumes `expected` if it is the next character.
     fn eat(&mut self, expected: char) -> bool {
-        if self.input.peek() == Some(&expected) {
-            self.input.next();
+        if self.peek() == Some(expected) {
+            self.bump();
             true
         } else {
             false
         }
     }
 
-    fn lex_string(&mut self) -> Token {
+    /// Lexes a string whose opening quote, at `start`, is already consumed.
+    fn lex_string(&mut self, start: Pos) -> SyntaxResult<Token> {
         let mut s = String::new();
         loop {
-            match self.input.next() {
-                None => panic!("Unterminated string literal"),
+            let char_pos = self.pos;
+            match self.bump() {
+                None | Some('\n') => {
+                    return Err(SyntaxError::new(start, "unterminated string literal"));
+                }
                 Some('"') => break,
-                Some('\\') => match self.input.next() {
+                Some('\\') => match self.bump() {
                     Some('n') => s.push('\n'),
                     Some('t') => s.push('\t'),
                     Some('r') => s.push('\r'),
                     Some('0') => s.push('\0'),
                     Some('\\') => s.push('\\'),
                     Some('"') => s.push('"'),
-                    Some(other) => panic!("Unknown escape sequence '\\{}' in string literal", other),
-                    None => panic!("Unterminated string literal"),
+                    None | Some('\n') => {
+                        return Err(SyntaxError::new(start, "unterminated string literal"));
+                    }
+                    Some(other) => {
+                        return Err(SyntaxError::new(
+                            char_pos,
+                            format!(
+                                "unknown escape sequence '\\{}' in string literal (known: \\n \\t \\r \\0 \\\\ \\\")",
+                                other
+                            ),
+                        ));
+                    }
                 },
                 Some(c) => s.push(c),
             }
         }
-        Token::StringLiteral(s)
+        Ok(Token::StringLiteral(s))
     }
 
-    fn next_token(&mut self) -> Token {
-        self.skip_whitespace_and_comments();
+    /// The next token and the place where it starts.
+    fn next_token(&mut self) -> SyntaxResult<(Token, Pos)> {
+        self.skip_whitespace_and_comments()?;
 
-        let c = match self.input.next() {
+        let start = self.pos;
+        let c = match self.bump() {
             Some(c) => c,
-            None => return Token::Eof,
+            None => return Ok((Token::Eof, self.last_token_end)),
         };
 
+        let token = self.lex_token(c, start)?;
+        self.last_token_end = self.pos;
+        Ok((token, start))
+    }
+
+    fn lex_token(&mut self, c: char, start: Pos) -> SyntaxResult<Token> {
         if c == '"' {
-            return self.lex_string();
+            return self.lex_string(start);
         }
 
         if c.is_ascii_alphabetic() || c == '_' {
             let mut ident = String::new();
             ident.push(c);
 
-            while let Some(&nxt) = self.input.peek() {
+            while let Some(nxt) = self.peek() {
                 if nxt.is_ascii_alphanumeric() || nxt == '_' {
-                    ident.push(self.input.next().unwrap());
+                    ident.push(nxt);
+                    self.bump();
                 } else {
                     break;
                 }
             }
 
-            return match ident.as_str() {
+            return Ok(match ident.as_str() {
                 "fn" => Token::Fn,
                 "let" => Token::Let,
                 "return" => Token::Return,
@@ -150,28 +283,32 @@ impl<'a> Lexer<'a> {
                 "u64" => Token::U64,
                 "u8" => Token::U8,
                 _ => Token::Identifier(ident),
-            };
+            });
         }
 
         if c.is_ascii_digit() {
             let mut num_str = String::new();
             num_str.push(c);
 
-            while let Some(&nxt) = self.input.peek() {
+            while let Some(nxt) = self.peek() {
                 if nxt.is_ascii_digit() {
-                    num_str.push(self.input.next().unwrap());
+                    num_str.push(nxt);
+                    self.bump();
                 } else {
                     break;
                 }
             }
 
             return match num_str.parse::<u64>() {
-                Ok(n) => Token::Number(n),
-                Err(_) => panic!("Integer literal {} does not fit in u64", num_str),
+                Ok(n) => Ok(Token::Number(n)),
+                Err(_) => Err(SyntaxError::new(
+                    start,
+                    format!("integer literal {} does not fit in u64", num_str),
+                )),
             };
         }
 
-        match c {
+        Ok(match c {
             '/' => Token::Slash,
             '%' => Token::Percent,
             '+' => Token::Plus,
@@ -204,7 +341,10 @@ impl<'a> Lexer<'a> {
                 if self.eat('=') {
                     Token::NotEq
                 } else {
-                    panic!("Unexpected character '!' (only '!=' is supported)")
+                    return Err(SyntaxError::new(
+                        start,
+                        "unexpected character '!' (only '!=' is supported)",
+                    ));
                 }
             }
             '<' => {
@@ -225,8 +365,22 @@ impl<'a> Lexer<'a> {
                     Token::Greater
                 }
             }
-            _ => panic!("Unexpected character encountered: {}", c),
-        }
+            _ => {
+                return Err(SyntaxError::new(
+                    start,
+                    format!("unexpected character {}", describe_char(c)),
+                ));
+            }
+        })
+    }
+}
+
+/// A character for an error message, with invisible ones spelled out.
+fn describe_char(c: char) -> String {
+    if c.is_control() || c.is_whitespace() {
+        format!("U+{:04X}", c as u32)
+    } else {
+        format!("'{}'", c)
     }
 }
 
@@ -399,325 +553,380 @@ struct Function {
     body: Vec<Stmt>,
 }
 
-struct Parser<'a> {
-    lexer: Lexer<'a>,
+struct Parser {
+    lexer: Lexer,
     current_token: Token,
+    /// Where `current_token` starts.
+    current_pos: Pos,
+    /// Where the token before `current_token` ends.
+    previous_end: Pos,
 }
 
-impl<'a> Parser<'a> {
-    fn new(mut lexer: Lexer<'a>) -> Self {
-        let current_token = lexer.next_token();
-        Self { lexer, current_token }
+impl Parser {
+    fn new(mut lexer: Lexer) -> SyntaxResult<Self> {
+        let (current_token, current_pos) = lexer.next_token()?;
+        Ok(Self {
+            lexer,
+            current_token,
+            current_pos,
+            previous_end: Pos { line: 1, col: 1 },
+        })
     }
 
-    fn advance(&mut self) {
-        self.current_token = self.lexer.next_token();
+    fn advance(&mut self) -> SyntaxResult<()> {
+        self.previous_end = self.lexer.last_token_end;
+        let (token, pos) = self.lexer.next_token()?;
+        self.current_token = token;
+        self.current_pos = pos;
+        Ok(())
     }
 
-    fn expect(&mut self, expected: Token, context: &str) {
+    /// An error at the current token, saying what was expected instead of it.
+    fn unexpected(&self, expected: &str) -> SyntaxError {
+        let message = if self.current_token == Token::Eof {
+            format!("unexpected end of file, expected {}", expected)
+        } else {
+            format!("expected {}, found {}", expected, self.current_token)
+        };
+        SyntaxError::new(self.current_pos, message)
+    }
+
+    fn expect(&mut self, expected: Token, context: &str) -> SyntaxResult<()> {
         if self.current_token != expected {
-            panic!(
-                "Expected {:?} {}, found {:?}",
-                expected, context, self.current_token
-            );
+            // A `;` missing at the end of a line is reported where it belongs,
+            // after the last token of that line, not at the start of the next.
+            if expected == Token::Semicolon
+                && self.current_token != Token::Eof
+                && self.current_pos.line > self.previous_end.line
+            {
+                return Err(SyntaxError::new(
+                    self.previous_end,
+                    format!("expected {} {}", expected, context),
+                ));
+            }
+            return Err(self.unexpected(&format!("{} {}", expected, context)));
         }
-        self.advance();
+        self.advance()
     }
 
-    fn parse_type(&mut self) -> Type {
+    /// Consumes an identifier and returns its name.
+    fn expect_identifier(&mut self, what: &str) -> SyntaxResult<String> {
+        let name = match &self.current_token {
+            Token::Identifier(s) => s.clone(),
+            _ => return Err(self.unexpected(what)),
+        };
+        self.advance()?;
+        Ok(name)
+    }
+
+    fn parse_type(&mut self) -> SyntaxResult<Type> {
         match &self.current_token {
             Token::U64 => {
-                self.advance();
-                Type::U64
+                self.advance()?;
+                Ok(Type::U64)
             }
             Token::U8 => {
-                self.advance();
-                Type::U8
+                self.advance()?;
+                Ok(Type::U8)
             }
             Token::Star => {
-                self.advance();
-                Type::Ptr(Box::new(self.parse_type()))
+                self.advance()?;
+                Ok(Type::Ptr(Box::new(self.parse_type()?)))
             }
-            other => panic!("Expected type, found {:?}", other),
+            _ => Err(self.unexpected("a type (u64, u8 or a pointer such as *u8)")),
         }
     }
 
-    fn parse_expr(&mut self) -> Expr {
+    fn parse_expr(&mut self) -> SyntaxResult<Expr> {
         self.parse_binary(0)
     }
 
     /// Precedence climbing: parses operators that bind tighter than `min_power`,
     /// all of them left-associative (`10 - 3 - 2` is `(10 - 3) - 2`).
-    fn parse_binary(&mut self, min_power: u8) -> Expr {
-        let mut left = self.parse_cast();
+    fn parse_binary(&mut self, min_power: u8) -> SyntaxResult<Expr> {
+        let mut left = self.parse_cast()?;
 
         while let Some((op, power)) = Op::from_token(&self.current_token) {
             if power <= min_power {
                 break;
             }
-            self.advance();
-            let right = self.parse_binary(power);
+            self.advance()?;
+            let right = self.parse_binary(power)?;
             left = Expr::new(ExprKind::Binary(Box::new(left), op, Box::new(right)));
         }
 
-        left
+        Ok(left)
     }
 
     /// `as` binds tighter than every binary operator and looser than the
     /// unary ones, so `-x as u8` is `(-x) as u8` and `a + b as u64` is
     /// `a + (b as u64)`.
-    fn parse_cast(&mut self) -> Expr {
-        let mut expr = self.parse_unary();
+    fn parse_cast(&mut self) -> SyntaxResult<Expr> {
+        let mut expr = self.parse_unary()?;
         while self.current_token == Token::As {
-            self.advance();
-            let target = self.parse_type();
+            self.advance()?;
+            let target = self.parse_type()?;
             expr = Expr::new(ExprKind::Cast(Box::new(expr), target));
         }
-        expr
+        Ok(expr)
     }
 
-    fn parse_unary(&mut self) -> Expr {
+    fn parse_unary(&mut self) -> SyntaxResult<Expr> {
         match &self.current_token {
             Token::Minus => {
-                self.advance();
-                Expr::new(ExprKind::Neg(Box::new(self.parse_unary())))
+                self.advance()?;
+                Ok(Expr::new(ExprKind::Neg(Box::new(self.parse_unary()?))))
             }
             Token::Star => {
-                self.advance();
-                Expr::new(ExprKind::Deref(Box::new(self.parse_unary())))
+                self.advance()?;
+                Ok(Expr::new(ExprKind::Deref(Box::new(self.parse_unary()?))))
             }
             Token::Ampersand => {
-                self.advance();
-                let name = match &self.current_token {
-                    Token::Identifier(s) => s.clone(),
-                    other => panic!("Expected identifier after '&', found {:?}", other),
-                };
-                self.advance();
-                Expr::new(ExprKind::AddrOf(name))
+                self.advance()?;
+                let name = self.expect_identifier("a variable name after '&'")?;
+                Ok(Expr::new(ExprKind::AddrOf(name)))
             }
             _ => self.parse_primary(),
         }
     }
 
-    fn parse_call_args(&mut self) -> Vec<Expr> {
-        self.expect(Token::LParen, "before call arguments");
+    fn parse_call_args(&mut self) -> SyntaxResult<Vec<Expr>> {
+        self.expect(Token::LParen, "before call arguments")?;
         let mut args = Vec::new();
         if self.current_token != Token::RParen {
             loop {
-                args.push(self.parse_expr());
+                args.push(self.parse_expr()?);
                 if self.current_token == Token::Comma {
-                    self.advance();
+                    self.advance()?;
                 } else {
                     break;
                 }
             }
         }
-        self.expect(Token::RParen, "after call arguments");
-        args
+        self.expect(Token::RParen, "after call arguments")?;
+        Ok(args)
     }
 
-    fn parse_primary(&mut self) -> Expr {
+    fn parse_primary(&mut self) -> SyntaxResult<Expr> {
         match &self.current_token {
             Token::Number(n) => {
                 let val = Expr::new(ExprKind::Number(*n));
-                self.advance();
-                val
+                self.advance()?;
+                Ok(val)
             }
             Token::StringLiteral(s) => {
                 let val = Expr::new(ExprKind::StringLiteral(s.clone()));
-                self.advance();
-                val
+                self.advance()?;
+                Ok(val)
             }
             Token::LParen => {
-                self.advance();
-                let expr = self.parse_expr();
-                self.expect(Token::RParen, "to close '('");
-                expr
+                self.advance()?;
+                let expr = self.parse_expr()?;
+                self.expect(Token::RParen, "to close '('")?;
+                Ok(expr)
             }
             Token::Identifier(s) => {
                 let name = s.clone();
-                self.advance();
+                self.advance()?;
                 if self.current_token == Token::LParen {
-                    let args = self.parse_call_args();
-                    Expr::new(ExprKind::Call(name, args))
+                    let args = self.parse_call_args()?;
+                    Ok(Expr::new(ExprKind::Call(name, args)))
                 } else {
-                    Expr::new(ExprKind::Identifier(name))
+                    Ok(Expr::new(ExprKind::Identifier(name)))
                 }
             }
             Token::Syscall => {
-                self.advance();
-                let args = self.parse_call_args();
+                let syscall_pos = self.current_pos;
+                self.advance()?;
+                let args = self.parse_call_args()?;
                 if args.len() != 4 {
-                    panic!("syscall takes exactly 4 arguments (rax, rdi, rsi, rdx), got {}", args.len());
+                    return Err(SyntaxError::new(
+                        syscall_pos,
+                        format!(
+                            "syscall takes exactly 4 arguments (rax, rdi, rsi, rdx), got {}",
+                            args.len()
+                        ),
+                    ));
                 }
-                Expr::new(ExprKind::Syscall(args))
+                Ok(Expr::new(ExprKind::Syscall(args)))
             }
-            other => panic!("Unexpected token in expression: {:?}", other),
+            _ => Err(self.unexpected("an expression")),
         }
     }
 
-    fn parse_block(&mut self) -> Vec<Stmt> {
-        self.expect(Token::LBrace, "at the beginning of the block");
+    fn parse_block(&mut self) -> SyntaxResult<Vec<Stmt>> {
+        self.expect(Token::LBrace, "at the beginning of the block")?;
 
         let mut stmts = Vec::new();
         while self.current_token != Token::RBrace && self.current_token != Token::Eof {
-            stmts.push(self.parse_statement());
+            stmts.push(self.parse_statement()?);
         }
 
-        self.expect(Token::RBrace, "at the end of the block");
-        stmts
+        self.expect(Token::RBrace, "at the end of the block")?;
+        Ok(stmts)
     }
 
-    fn parse_statement(&mut self) -> Stmt {
+    fn parse_statement(&mut self) -> SyntaxResult<Stmt> {
         match &self.current_token {
             Token::Let => {
-                self.advance();
-                let name = match &self.current_token {
-                    Token::Identifier(s) => s.clone(),
-                    other => panic!("Expected identifier after 'let', found {:?}", other),
-                };
-                self.advance();
+                self.advance()?;
+                let name = self.expect_identifier("a variable name after 'let'")?;
 
                 let var_type = if self.current_token == Token::Colon {
-                    self.advance();
-                    Some(self.parse_type())
+                    self.advance()?;
+                    Some(self.parse_type()?)
                 } else {
                     None
                 };
 
-                self.expect(Token::Assign, "after variable name");
-                let expr = self.parse_expr();
-                self.expect(Token::Semicolon, "after statement");
+                self.expect(Token::Assign, "after variable name")?;
+                let expr = self.parse_expr()?;
+                self.expect(Token::Semicolon, "after statement")?;
 
-                Stmt::Let(name, var_type, expr)
+                Ok(Stmt::Let(name, var_type, expr))
             }
             Token::Star => {
-                self.advance();
-                let ptr_expr = self.parse_unary();
-                self.expect(Token::Assign, "after pointer target");
-                let expr = self.parse_expr();
-                self.expect(Token::Semicolon, "after statement");
-                Stmt::DerefAssign(ptr_expr, expr)
+                self.advance()?;
+                let ptr_expr = self.parse_unary()?;
+                self.expect(Token::Assign, "after pointer target")?;
+                let expr = self.parse_expr()?;
+                self.expect(Token::Semicolon, "after statement")?;
+                Ok(Stmt::DerefAssign(ptr_expr, expr))
             }
             Token::Identifier(name) => {
                 let name = name.clone();
-                self.advance();
+                self.advance()?;
 
                 if self.current_token == Token::LParen {
-                    let args = self.parse_call_args();
-                    self.expect(Token::Semicolon, "after call");
-                    return Stmt::Expr(Expr::new(ExprKind::Call(name, args)));
+                    let args = self.parse_call_args()?;
+                    self.expect(Token::Semicolon, "after call")?;
+                    return Ok(Stmt::Expr(Expr::new(ExprKind::Call(name, args))));
                 }
 
-                self.expect(Token::Assign, "after variable name in assignment");
-                let expr = self.parse_expr();
-                self.expect(Token::Semicolon, "after assignment");
+                self.expect(Token::Assign, "after variable name in assignment")?;
+                let expr = self.parse_expr()?;
+                self.expect(Token::Semicolon, "after assignment")?;
 
-                Stmt::Assign(name, expr)
+                Ok(Stmt::Assign(name, expr))
             }
             Token::Return => {
-                self.advance();
+                self.advance()?;
                 let expr = if self.current_token == Token::Semicolon {
                     None
                 } else {
-                    Some(self.parse_expr())
+                    Some(self.parse_expr()?)
                 };
-                self.expect(Token::Semicolon, "after return");
-                Stmt::Return(expr)
+                self.expect(Token::Semicolon, "after return")?;
+                Ok(Stmt::Return(expr))
             }
             Token::If => {
-                self.advance();
-                let cond = self.parse_expr();
-                let then_branch = self.parse_block();
+                self.advance()?;
+                let cond = self.parse_expr()?;
+                let then_branch = self.parse_block()?;
 
                 let else_branch = if self.current_token == Token::Else {
-                    self.advance();
+                    self.advance()?;
                     if self.current_token == Token::If {
                         // `else if` is sugar for `else { if ... }`.
-                        Some(vec![self.parse_statement()])
+                        Some(vec![self.parse_statement()?])
                     } else {
-                        Some(self.parse_block())
+                        Some(self.parse_block()?)
                     }
                 } else {
                     None
                 };
 
-                Stmt::If(cond, then_branch, else_branch)
+                Ok(Stmt::If(cond, then_branch, else_branch))
             }
             Token::While => {
-                self.advance();
-                let cond = self.parse_expr();
-                let body = self.parse_block();
+                self.advance()?;
+                let cond = self.parse_expr()?;
+                let body = self.parse_block()?;
 
-                Stmt::While(cond, body)
+                Ok(Stmt::While(cond, body))
             }
             Token::Syscall => {
-                let expr = self.parse_expr();
-                self.expect(Token::Semicolon, "after statement");
-                Stmt::Expr(expr)
+                let expr = self.parse_expr()?;
+                self.expect(Token::Semicolon, "after statement")?;
+                Ok(Stmt::Expr(expr))
             }
-            other => panic!("Unexpected start of statement: {:?}", other),
+            _ => Err(self.unexpected("a statement")),
         }
     }
 
-    fn parse_function(&mut self) -> Function {
-        self.expect(Token::Fn, "at the start of a function");
+    fn parse_function(&mut self) -> SyntaxResult<Function> {
+        self.expect(Token::Fn, "at the start of a function")?;
 
-        let name = match &self.current_token {
-            Token::Identifier(s) => s.clone(),
-            other => panic!("Expected function name, found {:?}", other),
-        };
-        self.advance();
+        let name = self.expect_identifier("a function name after 'fn'")?;
 
-        self.expect(Token::LParen, "after function name");
+        self.expect(Token::LParen, "after function name")?;
 
         let mut params = Vec::new();
         if self.current_token != Token::RParen {
             loop {
-                let param_name = match &self.current_token {
-                    Token::Identifier(s) => s.clone(),
-                    other => panic!("Expected parameter name, found {:?}", other),
-                };
-                self.advance();
-
-                self.expect(Token::Colon, "after parameter name");
-
-                let param_type = self.parse_type();
+                let param_name = self.expect_identifier("a parameter name")?;
+                self.expect(Token::Colon, "after parameter name")?;
+                let param_type = self.parse_type()?;
                 params.push((param_name, param_type));
 
                 if self.current_token == Token::Comma {
-                    self.advance();
+                    self.advance()?;
                 } else {
                     break;
                 }
             }
         }
 
-        self.expect(Token::RParen, "after parameters");
+        self.expect(Token::RParen, "after parameters")?;
 
         let mut return_type = Type::Void;
         if self.current_token == Token::Arrow {
-            self.advance();
-            return_type = self.parse_type();
+            self.advance()?;
+            return_type = self.parse_type()?;
         }
 
-        let body = self.parse_block();
+        let body = self.parse_block()?;
 
-        Function {
+        Ok(Function {
             name,
             params,
             return_type,
             body,
-        }
+        })
     }
 
-    fn parse_program(&mut self) -> Vec<Function> {
+    fn parse_program(&mut self) -> SyntaxResult<Vec<Function>> {
         let mut funcs = Vec::new();
         while self.current_token != Token::Eof {
-            funcs.push(self.parse_function());
+            funcs.push(self.parse_function()?);
         }
-        funcs
+        Ok(funcs)
     }
+}
+
+/// Lexes and parses a whole program.
+fn parse_source(source: &str) -> SyntaxResult<Vec<Function>> {
+    Parser::new(Lexer::new(source))?.parse_program()
+}
+
+/// Formats a syntax error as an `error:` line naming `filename:line:col`,
+/// followed by the source line with a caret under the column.
+fn format_syntax_error(filename: &str, source: &str, error: &SyntaxError) -> String {
+    let Pos { line, col } = error.pos;
+    let mut out = format!("error: {}:{}:{}: {}", filename, line, col, error.message);
+    if let Some(text) = source.lines().nth(line - 1) {
+        let text = text.trim_end_matches('\r');
+        // Keep tabs in the padding so the caret lines up under the column.
+        let padding: String = text
+            .chars()
+            .take(col - 1)
+            .map(|c| if c == '\t' { '\t' } else { ' ' })
+            .collect();
+        let gutter = line.to_string();
+        let blank = " ".repeat(gutter.len());
+        out.push_str(&format!("\n{} |\n{} | {}\n{} | {}^", blank, gutter, text, blank, padding));
+    }
+    out
 }
 
 /// True when every path through `stmts` ends in a `return`.
@@ -1661,13 +1870,21 @@ fn main() {
         }
     };
 
-    let source_code = std::fs::read_to_string(&filename)
-        .unwrap_or_else(|_| panic!("Failed to read file {}", filename));
+    let source_code = match std::fs::read_to_string(&filename) {
+        Ok(source) => source,
+        Err(e) => {
+            eprintln!("error: cannot read {}: {}", filename, e);
+            std::process::exit(1);
+        }
+    };
 
-    let lexer = Lexer::new(&source_code);
-    let mut parser = Parser::new(lexer);
-
-    let mut ast = parser.parse_program();
+    let mut ast = match parse_source(&source_code) {
+        Ok(ast) => ast,
+        Err(error) => {
+            eprintln!("{}", format_syntax_error(&filename, &source_code, &error));
+            std::process::exit(1);
+        }
+    };
     if let Err(message) = TypeChecker::check_program(&mut ast) {
         eprintln!("error: {}", message);
         std::process::exit(1);
@@ -1681,5 +1898,105 @@ fn main() {
         std::process::exit(1);
     } else {
         println!("Successfully compiled {} to {} (Stage 5 completed)", filename, output_path);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tokens(source: &str) -> Vec<(Token, Pos)> {
+        let mut lexer = Lexer::new(source);
+        let mut out = Vec::new();
+        loop {
+            let (token, pos) = lexer.next_token().expect("lexer error");
+            let done = token == Token::Eof;
+            out.push((token, pos));
+            if done {
+                return out;
+            }
+        }
+    }
+
+    fn parse_error(source: &str) -> SyntaxError {
+        match parse_source(source) {
+            Ok(_) => panic!("expected a syntax error for {:?}", source),
+            Err(error) => error,
+        }
+    }
+
+    fn at(line: usize, col: usize) -> Pos {
+        Pos { line, col }
+    }
+
+    #[test]
+    fn tokens_carry_their_line_and_column() {
+        let found = tokens("fn f() -> u8 {\n  /* x\n */ return 1;\n}\n");
+        let expected = vec![
+            (Token::Fn, at(1, 1)),
+            (Token::Identifier("f".into()), at(1, 4)),
+            (Token::LParen, at(1, 5)),
+            (Token::RParen, at(1, 6)),
+            (Token::Arrow, at(1, 8)),
+            (Token::U8, at(1, 11)),
+            (Token::LBrace, at(1, 14)),
+            (Token::Return, at(3, 5)),
+            (Token::Number(1), at(3, 12)),
+            (Token::Semicolon, at(3, 13)),
+            (Token::RBrace, at(4, 1)),
+            // The end of file sits just after the last token.
+            (Token::Eof, at(4, 2)),
+        ];
+        assert_eq!(found, expected);
+    }
+
+    #[test]
+    fn columns_count_characters_not_bytes() {
+        let error = parse_error("fn _start() {\n    let s: *u8 = \"ї\"; ж\n}\n");
+        assert_eq!(error, SyntaxError::new(at(2, 23), "unexpected character 'ж'"));
+    }
+
+    #[test]
+    fn invisible_characters_are_named_by_code_point() {
+        let error = parse_error("fn _start() {\u{7}}");
+        assert_eq!(error, SyntaxError::new(at(1, 14), "unexpected character U+0007"));
+    }
+
+    #[test]
+    fn valid_program_parses() {
+        let funcs = parse_source(
+            "// comment\nfn add(a: u64, b: *u8) -> u64 { return a + *b as u64; }\n/* trailing */",
+        )
+        .expect("should parse");
+        assert_eq!(funcs.len(), 1);
+        assert_eq!(funcs[0].name, "add");
+        assert_eq!(funcs[0].params.len(), 2);
+        assert_eq!(funcs[0].return_type, Type::U64);
+    }
+
+    #[test]
+    fn empty_source_is_an_empty_program() {
+        assert!(parse_source("").unwrap().is_empty());
+        assert!(parse_source("  // only a comment\n").unwrap().is_empty());
+    }
+
+    #[test]
+    fn error_report_shows_the_line_and_a_caret() {
+        let source = "fn _start() {\n\tlet x = 1 $ 2;\n}\n";
+        let error = parse_error(source);
+        assert_eq!(
+            format_syntax_error("prog.aeg", source, &error),
+            "error: prog.aeg:2:12: unexpected character '$'\n  |\n2 | \tlet x = 1 $ 2;\n  | \t          ^"
+        );
+    }
+
+    #[test]
+    fn error_report_at_end_of_file() {
+        let source = "fn _start() {\n    return 1 +";
+        let error = parse_error(source);
+        assert_eq!(
+            format_syntax_error("prog.aeg", source, &error),
+            "error: prog.aeg:2:15: unexpected end of file, expected an expression\n  |\n2 |     return 1 +\n  |               ^"
+        );
     }
 }

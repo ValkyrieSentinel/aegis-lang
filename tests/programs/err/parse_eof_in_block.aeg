@@ -1,0 +1,5 @@
+// expect-error: :5:18: unexpected end of file, expected '}' at the end of the block
+fn _start() {
+    let x = 1;
+    if x > 0 {
+        return x;

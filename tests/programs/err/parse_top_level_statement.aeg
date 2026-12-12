@@ -1,0 +1,4 @@
+// expect-error: :2:1: expected 'fn' at the start of a function, found 'let'
+let x = 1;
+fn _start() {
+}

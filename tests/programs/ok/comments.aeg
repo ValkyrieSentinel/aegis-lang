@@ -1,0 +1,11 @@
+// expect-exit: 7
+// expect-stdout: a/*b*/c//d\n
+/* A block comment
+   over several lines, with // inside. */
+fn _start() {
+    let x: u64 = 3; // line comment
+    /* inline */ let y: u64 = /* in an expression */ 4;
+    let msg: *u8 = "a/*b*/c//d\n"; /**/
+    syscall(1, 1, msg, 11);
+    return x + y;
+}
