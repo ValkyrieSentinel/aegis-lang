@@ -1,4 +1,5 @@
 // expect-error: does not fit in u64
+// stage: parse (the lexer and parser still stop with a panic rather than an error line)
 fn _start() {
     return 18446744073709551616;
 }

@@ -1,0 +1,5 @@
+// expect-error: mismatched types in assignment through a pointer: expected u8, found *u8
+fn _start() {
+    let p = "x";
+    *p = p;
+}

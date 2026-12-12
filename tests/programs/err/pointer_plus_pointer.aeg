@@ -1,0 +1,4 @@
+// expect-error: operator '+' cannot be applied to *u8 and *u8
+fn _start() {
+    let p = "a" + "b";
+}

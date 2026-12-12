@@ -1,0 +1,5 @@
+// expect-error: mismatched types in 'let b': expected u8, found u64 (use 'as u8' to convert)
+fn _start() {
+    let a: u64 = 300;
+    let b: u8 = a;
+}

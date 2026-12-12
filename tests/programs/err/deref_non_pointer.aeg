@@ -1,0 +1,5 @@
+// expect-error: cannot dereference a value of type u64
+fn _start() {
+    let a: u64 = 1;
+    return *a;
+}

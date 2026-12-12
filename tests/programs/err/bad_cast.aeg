@@ -1,0 +1,5 @@
+// expect-error: cannot cast u8 to *u8
+fn _start() {
+    let b: u8 = 1;
+    let p = b as *u8;
+}

@@ -1,0 +1,8 @@
+// expect-error: mismatched types in return value: expected *u8, found u64
+fn name() -> *u8 {
+    return 5;
+}
+
+fn _start() {
+    name();
+}
